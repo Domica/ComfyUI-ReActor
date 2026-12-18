@@ -37,7 +37,13 @@ from scripts.reactor_faceswap import (
 )
 from scripts.reactor_swapper import (
     unload_all_models,
+    sort_by_order,
+    getFaceSwapModel,
+    insightface_path,
+    reswapper_path,
+    hyperswap_path,
 )
+from scripts.r_faceboost.swapper import in_swap
 from scripts.reactor_logger import logger
 from reactor_utils import (
     batch_tensor_to_pil,
@@ -1728,14 +1734,835 @@ class ReActorFaceSimilarity:
         return (sim_float, sim_text)
 
 
+# CodeFormer weights are reloaded from disk by restorer.get_restored_face() on
+# every single call, which turns a 100-frame clip into several minutes of pure
+# disk I/O. Keep one instance alive for the whole session instead.
+_CODEFORMER_CACHE = {"name": None, "net": None}
+
+
+def _load_codeformer(face_restore_model):
+    key = str(face_restore_model).lower()
+    if _CODEFORMER_CACHE["name"] == key and _CODEFORMER_CACHE["net"] is not None:
+        return _CODEFORMER_CACHE["net"]
+
+    from r_basicsr.utils.registry import ARCH_REGISTRY
+
+    device = model_management.get_torch_device()
+    net = ARCH_REGISTRY.get("CodeFormer")(
+        dim_embd=512,
+        codebook_size=1024,
+        n_head=8,
+        n_layers=9,
+        connect_list=["32", "64", "128", "256"],
+    ).to(device)
+    model_path = folder_paths.get_full_path("facerestore_models", face_restore_model)
+    net.load_state_dict(torch.load(model_path, map_location=device)["params_ema"])
+    net.eval()
+
+    _CODEFORMER_CACHE["name"] = key
+    _CODEFORMER_CACHE["net"] = net
+    return net
+
+
+class ReActorSmartVideoSwap:
+    """Video face swap that follows one identity instead of the largest face.
+
+    The stock ReActor node applies a single face index to the whole IMAGE batch.
+    In a moving shot the dominant face can change (Johnny in the background is
+    replaced by Toshi in the foreground), so a fixed index swaps the wrong
+    person. This node detects faces per frame, locks onto a target embedding
+    (either an explicit reference image or the configured face on the first
+    usable frame), resolves the correct ReActor index for every frame and calls
+    the original ReActor swapper in contiguous index groups. Frames where the
+    target is not detected are returned untouched - no cropping, no seam.
+    """
+
+    @classmethod
+    def INPUT_TYPES(s):
+        orders = ["left-right", "right-left", "top-bottom", "bottom-top", "small-large", "large-small"]
+        return {
+            "required": {
+                "enabled": ("BOOLEAN", {"default": True, "label_off": "OFF", "label_on": "ON"}),
+                "input_image": ("IMAGE",),
+                "source_image": ("IMAGE",),
+                "swap_model": (list(model_names().keys()),),
+                "facedetection": (["retinaface_resnet50", "retinaface_mobile0.25", "YOLOv5l", "YOLOv5n"],),
+                "face_restore_model": (get_model_names(get_restorers),),
+                "face_restore_visibility": ("FLOAT", {"default": 1, "min": 0.1, "max": 1, "step": 0.05}),
+                "codeformer_weight": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1, "step": 0.05}),
+                "detect_gender_input": (["no", "female", "male"], {"default": "no"}),
+                "detect_gender_source": (["no", "female", "male"], {"default": "no"}),
+                "source_faces_index": ("STRING", {"default": "0"}),
+                "source_faces_order": (orders, {"default": "large-small"}),
+                "input_faces_order": (orders, {"default": "large-small"}),
+                "input_faces_index": ("STRING", {"default": "0"}),
+                "similarity_threshold": ("FLOAT", {"default": 0.55, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "console_log_level": ([0, 1, 2], {"default": 1}),
+            },
+            "optional": {
+                "target_image": ("IMAGE",),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("SWAPPED_IMAGE", "TRACK_INFO")
+    FUNCTION = "execute"
+    CATEGORY = "🌌 ReActor/Face Swap"
+
+    @staticmethod
+    def _first_index(value):
+        try:
+            parts = [p.strip() for p in str(value).split(",") if p.strip().isdigit()]
+            return int(parts[0]) if parts else 0
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _detect(img_cv, big=False):
+        # Detection is by far the most expensive per-frame step. Reference /
+        # donor images use the larger detector input so small faces are found,
+        # but video frames use ReActor's default 640 - the target face is the
+        # subject of the shot, so 1280 only added seconds per frame.
+        size = 1280 if big else 640
+        return analyze_faces(img_cv, det_size=(size, size)) or []
+
+    @staticmethod
+    def _restore_faces(fakes, face_restore_model, visibility, weight, size=512, chunk=1):
+        """Restore aligned face crops one by one.
+
+        Batching looks faster but is dramatically slower on cards with ~6 GB of
+        VRAM: batch 8 measured 2.6s/face versus 0.2s/face for single faces,
+        because CodeFormer at 512px thrashes memory. Keep chunk=1 unless the
+        card is large.
+        """
+        net = _load_codeformer(face_restore_model)
+        device = model_management.get_torch_device()
+        restored_all = []
+
+        for start in range(0, len(fakes), chunk):
+            part = fakes[start : start + chunk]
+            tensors = []
+            for face in part:
+                up = cv2.resize(face, (size, size), interpolation=cv2.INTER_CUBIC)
+                t = torch.from_numpy(np.ascontiguousarray(up[:, :, ::-1])).permute(2, 0, 1)
+                t = t.float().div_(255.0)
+                normalize(t, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
+                tensors.append(t)
+
+            batch = torch.stack(tensors).to(device)
+            with torch.no_grad():
+                out = net(batch, w=weight)[0]
+            out = (out.clamp(-1.0, 1.0) + 1.0) * 0.5
+            arr = (out.permute(0, 2, 3, 1).cpu().numpy() * 255.0).round().astype(np.uint8)
+
+            for idx, rgb in enumerate(arr):
+                face = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                if visibility < 1:
+                    base = cv2.resize(part[idx], (size, size), interpolation=cv2.INTER_CUBIC)
+                    face = (base * (1 - visibility) + face * visibility).astype(np.uint8)
+                restored_all.append(face)
+
+            del batch, out, tensors
+        return restored_all
+
+    @staticmethod
+    def _embedding(face):
+        emb = getattr(face, "normed_embedding", None)
+        if emb is None:
+            return None
+        emb = np.asarray(emb, dtype=np.float32)
+        norm = float(np.linalg.norm(emb))
+        if norm <= 1e-6:
+            return None
+        return emb / norm
+
+    @staticmethod
+    def _to_cv(pil_image):
+        return cv2.cvtColor(np.array(pil_image.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+    def execute(
+        self,
+        enabled,
+        input_image,
+        source_image,
+        swap_model,
+        facedetection,
+        face_restore_model,
+        face_restore_visibility,
+        codeformer_weight,
+        detect_gender_input,
+        detect_gender_source,
+        source_faces_index,
+        source_faces_order,
+        input_faces_order,
+        input_faces_index,
+        similarity_threshold,
+        console_log_level,
+        target_image=None,
+    ):
+        apply_log_level(console_log_level)
+
+        if not enabled:
+            return (input_image, "Smart ReActor disabled")
+        if source_image is None:
+            logger.error("Smart ReActor: no source (donor) face provided")
+            return (input_image, "No donor face")
+
+        # Keep the frame batch on the CPU. A 147-frame 1280x540 batch is ~1.2 GB;
+        # duplicating it on a 6 GB GPU leaves no room for CodeFormer and the run
+        # looks frozen while VRAM thrashes. Only the small face crops need VRAM.
+        frames = input_image.detach().cpu() if hasattr(input_image, "cpu") else input_image
+        pil_frames = batch_tensor_to_pil(frames)
+        if not pil_frames:
+            return (input_image, "No frames")
+
+        # 1. Detect faces ONCE per frame and keep the exact order ReActor uses.
+        # Storing embeddings/bboxes avoids a second full detection pass and lets
+        # the assignment loop run without touching the detector again.
+        detected = []
+        for pil in pil_frames:
+            faces = self._detect(self._to_cv(pil))
+            if not faces:
+                detected.append(([], [], []))
+                continue
+            ordered = sort_by_order(faces, input_faces_order)
+            boxes = [tuple(float(v) for v in face.bbox[:4]) for face in ordered]
+            embeddings = [self._embedding(face) for face in ordered]
+            detected.append((boxes, embeddings, ordered))
+
+        # 2. Resolve the identity to follow.
+        target_embedding = None
+        target_source = "auto"
+        if target_image is not None:
+            ref_pil = tensor_to_pil(target_image)
+            ref_faces = self._detect(self._to_cv(ref_pil), big=True)
+            if ref_faces:
+                target_embedding = self._embedding(ref_faces[0])
+                target_source = "reference image"
+        if target_embedding is None:
+            initial_index = self._first_index(input_faces_index)
+            for frame_no, (boxes, embeddings, _faces) in enumerate(detected):
+                if not embeddings:
+                    continue
+                if initial_index < len(embeddings):
+                    target_embedding = embeddings[initial_index]
+                    target_source = f"auto frame {frame_no}, index {initial_index}"
+                break
+
+        if target_embedding is None:
+            logger.error("Smart ReActor: target face not found; video left unchanged")
+            return (input_image, "Target face not found")
+
+        logger.status(f"Smart ReActor: locked target from {target_source}; {len(pil_frames)} frames")
+
+        # 3. Resolve a ReActor face index for every frame from cached detections.
+        assignments = []
+        previous_center = None
+        for frame_no, (boxes, embeddings, _faces) in enumerate(detected):
+            valid = [i for i, emb in enumerate(embeddings) if emb is not None]
+            if not valid:
+                assignments.append(None)
+                continue
+
+            similarities = [
+                float(np.dot(embeddings[i], target_embedding)) if embeddings[i] is not None else -1.0
+                for i in range(len(boxes))
+            ]
+            best = max(valid, key=lambda i: similarities[i])
+            best_similarity = similarities[best]
+
+            # If two identities score almost the same, prefer spatial continuity
+            # so a fast head turn cannot hand the lock to a bystander.
+            if previous_center is not None:
+                close = [i for i in valid if similarities[i] >= best_similarity - 0.04]
+                if len(close) > 1:
+                    def distance(i):
+                        x1, y1, x2, y2 = boxes[i]
+                        return np.linalg.norm(np.array([(x1 + x2) / 2, (y1 + y2) / 2]) - previous_center)
+                    best = min(close, key=distance)
+                    best_similarity = similarities[best]
+
+            if best_similarity < similarity_threshold:
+                assignments.append(None)
+                continue
+
+            assignments.append(best)
+            x1, y1, x2, y2 = boxes[best]
+            previous_center = np.array([(x1 + x2) / 2, (y1 + y2) / 2], dtype=np.float32)
+
+            # Very slow embedding refresh adapts to profile/lighting without
+            # drifting onto the other person standing nearby.
+            if best_similarity > max(0.35, similarity_threshold + 0.1) and embeddings[best] is not None:
+                target_embedding = target_embedding * 0.98 + embeddings[best] * 0.02
+                target_embedding /= np.linalg.norm(target_embedding)
+
+        # 4. Group ALL frames by unique index, then swap them straight through the
+        # low-level swapper. The stock node re-detects the target face and runs the
+        # NSFW model for every single frame (that is what made a 100-frame clip take
+        # many minutes). Here the face objects are already known, so only the swap
+        # network runs, followed by ONE batched CodeFormer pass for the whole group.
+        groups = {}
+        for position, index in enumerate(assignments):
+            groups.setdefault(index, []).append(position)
+
+        result_frames = frames.clone()
+        swaps = 0
+        skipped = 0
+        faces_restored = 0
+
+        ordered_groups = sorted(
+            groups.items(),
+            key=lambda item: (item[0] is None, item[0] if item[0] is not None else 0),
+        )
+
+        swap_model_name = os.path.basename(str(swap_model))
+        restore_codeformer = bool(face_restore_model) and "codeformer" in str(face_restore_model).lower()
+        use_fast_swap = "hyperswap" not in swap_model_name.lower()
+
+        source_face = None
+        face_swapper = None
+        pbar = None
+        done = 0
+
+        if use_fast_swap:
+            src_faces = self._detect(self._to_cv(tensor_to_pil(source_image)), big=True)
+            if src_faces:
+                src_ordered = sort_by_order(src_faces, source_faces_order)
+                src_index = self._first_index(source_faces_index)
+                source_face = src_ordered[src_index] if src_index < len(src_ordered) else src_ordered[0]
+            if source_face is None:
+                logger.error("Smart ReActor: donor face could not be detected")
+                return (input_image, "Donor face not found")
+
+            model_path = os.path.join(
+                reswapper_path if "reswapper" in swap_model_name.lower() else insightface_path,
+                swap_model_name,
+            )
+            face_swapper = getFaceSwapModel(model_path)
+            pbar = comfy.utils.ProgressBar(len(pil_frames))
+
+        for index, positions in ordered_groups:
+            if index is None:
+                skipped += len(positions)
+                if pbar is not None:
+                    done += len(positions)
+                    pbar.update_absolute(done)
+                continue
+
+            logger.status(f"Smart ReActor: swapping index {index} on {len(positions)} frame(s)")
+
+            if not use_fast_swap:
+                # HyperSwap ships its own API - keep the original ReActor path.
+                swapped, _, _ = reactor().execute(
+                    enabled=True,
+                    input_image=frames[positions],
+                    swap_model=swap_model,
+                    detect_gender_source=detect_gender_source,
+                    detect_gender_input=detect_gender_input,
+                    source_faces_index=source_faces_index,
+                    input_faces_index=str(index),
+                    console_log_level=console_log_level,
+                    face_restore_model=face_restore_model,
+                    face_restore_visibility=face_restore_visibility,
+                    codeformer_weight=codeformer_weight,
+                    facedetection=facedetection,
+                    source_image=source_image,
+                    face_model=None,
+                    faces_order=[input_faces_order, source_faces_order],
+                    face_boost=None,
+                )
+                if hasattr(swapped, "shape") and swapped.shape[0] == len(positions):
+                    swapped = swapped.to(device=result_frames.device, dtype=result_frames.dtype)
+                    result_frames[positions] = swapped
+                    swaps += len(positions)
+                else:
+                    skipped += len(positions)
+                continue
+
+            fakes, mats, widths, targets = [], [], [], []
+            for pos in positions:
+                frame_faces = detected[pos][2]
+                if index >= len(frame_faces):
+                    continue
+                img_bgr = self._to_cv(pil_frames[pos])
+                fake, M = face_swapper.get(img_bgr, frame_faces[index], source_face, paste_back=False)
+                fakes.append(fake)
+                mats.append(M)
+                widths.append(fake.shape[1])
+                targets.append((pos, img_bgr))
+
+            if not fakes:
+                skipped += len(positions)
+                continue
+
+            if restore_codeformer:
+                faces = self._restore_faces(
+                    fakes, face_restore_model, face_restore_visibility, codeformer_weight
+                )
+                faces_restored += len(faces)
+            else:
+                faces = [cv2.resize(f, (512, 512), interpolation=cv2.INTER_CUBIC) for f in fakes]
+
+            for (pos, img_bgr), face_img, M, width in zip(targets, faces, mats, widths):
+                # The restored crop is upscaled relative to the 128px swapped face,
+                # so the affine matrix has to be scaled with it.
+                scale = face_img.shape[1] / float(width)
+                merged = in_swap(img_bgr, face_img, M * scale)
+                rgb = cv2.cvtColor(merged, cv2.COLOR_BGR2RGB)
+                result_frames[pos] = torch.from_numpy(rgb).to(dtype=result_frames.dtype).div_(255.0)
+                swaps += 1
+                done += 1
+                if pbar is not None:
+                    pbar.update_absolute(done)
+                if done % 20 == 0:
+                    logger.status(f"Smart ReActor: {done}/{len(pil_frames)} frames processed")
+
+        info = (
+            f"Smart ReActor: source={target_source}; swapped={swaps}; "
+            f"skipped={skipped}; groups={len(ordered_groups)}; "
+            f"restored={faces_restored}; threshold={similarity_threshold:.2f}"
+        )
+        logger.status(info)
+        return (result_frames, info)
+
+
+class VideoDialogMouthComposite:
+    """Blend only the lower-face region of Wav2Lip frames onto the original video.
+
+    Wav2Lip rewrites the whole detected face box. This node keeps every other
+    pixel (eyes, brows, identity cues, background) from the untouched source
+    frames and pastes the generated mouth through a soft elliptical mask.
+    """
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "original_image": ("IMAGE",),
+                "generated_image": ("IMAGE",),
+                "face_index": ("INT", {"default": 0, "min": 0, "max": 20}),
+                "mouth_height": ("FLOAT", {"default": 0.40, "min": 0.15, "max": 0.75, "step": 0.01}),
+                "mouth_width": ("FLOAT", {"default": 0.80, "min": 0.30, "max": 1.0, "step": 0.01}),
+                "feather": ("FLOAT", {"default": 0.30, "min": 0.0, "max": 1.0, "step": 0.01}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("IMAGE",)
+    FUNCTION = "execute"
+    CATEGORY = "🌌 ReActor/Video"
+
+    def execute(self, original_image, generated_image, face_index, mouth_height, mouth_width, feather):
+        if generated_image is None or generated_image.shape[0] < 1:
+            return (original_image,)
+
+        original_pils = batch_tensor_to_pil(original_image)
+        generated_pils = batch_tensor_to_pil(generated_image)
+        gen_count = len(generated_pils)
+        out_count = len(original_pils)
+        out_pils = []
+
+        for i, orig_pil in enumerate(original_pils):
+            gen_i = (
+                i
+                if gen_count == out_count
+                else min(gen_count - 1, int(round(i * gen_count / max(1, out_count))))
+            )
+            gen_pil = generated_pils[gen_i]
+
+            cv_orig = cv2.cvtColor(np.array(orig_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
+            cv_gen = cv2.cvtColor(np.array(gen_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+            # Locate the region Wav2Lip actually changed instead of running a
+            # second face detector. The two detectors disagree on the box,
+            # which pasted eyes/background onto the mouth and left patches.
+            diff = cv2.absdiff(cv_orig, cv_gen)
+            gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+            _, changed = cv2.threshold(gray, 12, 255, cv2.THRESH_BINARY)
+            changed = cv2.morphologyEx(changed, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+            contours, _ = cv2.findContours(changed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                out_pils.append(orig_pil)
+                continue
+            contour = max(contours, key=cv2.contourArea)
+            if cv2.contourArea(contour) < 20:
+                out_pils.append(orig_pil)
+                continue
+
+            x, y, w, h = cv2.boundingRect(contour)
+            if w <= 4 or h <= 4:
+                out_pils.append(orig_pil)
+                continue
+
+            # Sanity guard: a real mouth edit is a fraction of the frame. If
+            # the diff covers most of the image the frames are not aligned,
+            # so leave the original untouched instead of pasting garbage.
+            frame_area = float(cv_orig.shape[0] * cv_orig.shape[1])
+            if w * h > frame_area * 0.5 or w * h < 64:
+                out_pils.append(orig_pil)
+                continue
+
+            center = (int(round(x + w / 2)), int(round(y + h * 0.78)))
+            rx = max(4, int(round(w * mouth_width / 2)))
+            ry = max(4, int(round(h * mouth_height / 2)))
+            mask = np.zeros(cv_orig.shape[:2], dtype=np.uint8)
+            cv2.ellipse(mask, center, (rx, ry), 0, 0, 360, 255, thickness=-1)
+
+            blur = int(round(min(rx, ry) * max(0.0, float(feather)) * 0.5))
+            if blur > 1:
+                mask = cv2.GaussianBlur(mask, (blur | 1, blur | 1), 0)
+
+            alpha = mask.astype(np.float32)[..., None] / 255.0
+            merged = cv_orig.astype(np.float32) * (1.0 - alpha) + cv_gen.astype(np.float32) * alpha
+            out_pils.append(Image.fromarray(cv2.cvtColor(merged.round().astype(np.uint8), cv2.COLOR_BGR2RGB)))
+
+        return (batched_pil_to_tensor(out_pils),)
+
+
+class ReActorHairTransfer:
+    """Copies the donor hairstyle onto frames that were already face swapped.
+
+    inswapper_128 only replaces a 128px aligned face patch, so the hairstyle
+    always stays the original one - the face changes, the hair does not. This
+    node adds a second pass: the donor image and every frame are mapped into
+    the same 512px canonical face space (scale + rotation from the 5 keypoints),
+    the donor hair is taken from a BiSeNet parse mask and pasted there, then the
+    canvas is warped back onto the frame.
+
+    Working in the aligned space is what makes the hair follow the head instead
+    of sliding over it like a sticker: the same transform that rotates the face
+    also rotates the hair. Frames where no face is found are returned untouched.
+
+    auto_skip compares the donor hair with the hair already in the frame
+    (silhouette IoU + Lab colour distance) and skips the whole clip when they
+    are already close, so a near-identical donor does not get a synthetic
+    hairline for nothing.
+    """
+
+    CANVAS = 512
+    EYE_Y = 0.40  # eye midpoint height in the canvas, leaves room for tall hair
+    HAIR_LABEL = 17  # CelebAMask-HQ / BiSeNet class for hair
+    BASE112 = np.array(
+        [
+            [38.2946, 51.6963],
+            [73.5318, 51.5014],
+            [56.0252, 71.7366],
+            [41.5493, 92.3655],
+            [70.7299, 92.2041],
+        ],
+        dtype=np.float32,
+    )
+
+    _parse_model = None
+
+    @classmethod
+    def INPUT_TYPES(s):
+        orders = ["left-right", "right-left", "top-bottom", "bottom-top", "small-large", "large-small"]
+        return {
+            "required": {
+                "input_image": ("IMAGE",),
+                "source_image": ("IMAGE",),
+                "hair_strength": ("FLOAT", {"default": 0.85, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "hair_expand": ("INT", {"default": 8, "min": 0, "max": 48, "step": 1}),
+                "max_fit_error": ("INT", {"default": 18, "min": 4, "max": 80, "step": 1}),
+                "color_match": ("FLOAT", {"default": 0.4, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "auto_skip": ("BOOLEAN", {"default": True, "label_off": "ALWAYS APPLY", "label_on": "SKIP IF SIMILAR"}),
+                "skip_threshold": ("FLOAT", {"default": 0.72, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "input_faces_order": (orders, {"default": "left-right"}),
+                "input_faces_index": ("STRING", {"default": "0"}),
+                "console_log_level": ([0, 1, 2], {"default": 1}),
+            },
+            "optional": {},
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("IMAGE", "HAIR_INFO")
+    FUNCTION = "execute"
+    CATEGORY = "🌌 ReActor/Face Swap"
+
+    # ------------------------------------------------------------------ helpers
+
+    @staticmethod
+    def _first_index(value):
+        try:
+            parts = [p.strip() for p in str(value).split(",") if p.strip().isdigit()]
+            return int(parts[0]) if parts else 0
+        except Exception:
+            return 0
+
+    @classmethod
+    def _template(cls):
+        s = cls.CANVAS * 0.22 / float(cls.BASE112[1, 0] - cls.BASE112[0, 0])
+        eye_mid = (cls.BASE112[0] + cls.BASE112[1]) / 2.0
+        t = cls.BASE112.copy()
+        t[:, 0] = (t[:, 0] - eye_mid[0]) * s + cls.CANVAS * 0.5
+        t[:, 1] = (t[:, 1] - eye_mid[1]) * s + cls.CANVAS * cls.EYE_Y
+        return t
+
+    @classmethod
+    def _sim_matrix(cls, kps):
+        """Similarity transform kps -> canonical canvas, plus its fit error.
+
+        Fitted over all 5 keypoints (LMEDS) instead of just the eye vector: in a
+        3/4 view the eye distance shrinks and an eye-only fit blows the scale up
+        by up to 6x, which pasted the hair above the head instead of on it.
+
+        The residual is the mean distance between the projected keypoints and the
+        template. A frontal face fits in a few pixels; once the head turns the
+        mouth corners collapse toward the nose and no similarity fits them any
+        more, so the residual grows - that is a far more reliable "is this frame
+        usable" signal than insightface's pose, which comes back as NaN here.
+        """
+        tmpl = cls._template()
+        src = np.asarray(kps, dtype=np.float32)
+        if src.shape[0] < 5:
+            return None, None
+        try:
+            m, _ = cv2.estimateAffinePartial2D(src[:5], tmpl, method=cv2.LMEDS)
+        except cv2.error:
+            return None, None
+        if m is None:
+            return None, None
+        proj = (m[:, :2] @ src[:5].T).T + m[:, 2]
+        resid = float(np.mean(np.linalg.norm(proj - tmpl, axis=1)))
+        return m, resid
+
+    @classmethod
+    def _parse(cls):
+        if cls._parse_model is None:
+            from r_facelib.parsing import init_parsing_model
+
+            device = model_management.get_torch_device()
+            cls._parse_model = init_parsing_model(model_name="bisenet", device=device)
+            logger.info("[HairTransfer] BiSeNet face parsing loaded")
+        return cls._parse_model
+
+    @classmethod
+    def _hair_mask(cls, aligned_bgr):
+        """255 where the aligned 512x512 crop is hair."""
+        net = cls._parse()
+        device = model_management.get_torch_device()
+        inp = cv2.resize(aligned_bgr, (512, 512), interpolation=cv2.INTER_LINEAR)
+        inp = inp.astype(np.float32) / 255.0
+        inp = np.ascontiguousarray(inp[:, :, ::-1])  # BGR -> RGB
+        t = torch.from_numpy(inp).permute(2, 0, 1).unsqueeze(0).float().to(device)
+        normalize(t, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
+        with torch.no_grad():
+            logits = net(t)[0]
+        labels = logits.argmax(dim=1)[0].detach().cpu().numpy().astype(np.uint8)
+        if labels.shape[0] != cls.CANVAS:
+            labels = cv2.resize(labels, (cls.CANVAS, cls.CANVAS), interpolation=cv2.INTER_NEAREST)
+        return (labels == cls.HAIR_LABEL).astype(np.uint8) * 255
+
+    @staticmethod
+    def _similarity_score(donor_mask, target_mask, donor_bgr, target_bgr):
+        """0 = completely different hair, 1 = same silhouette and colour."""
+        d = donor_mask > 0
+        t = target_mask > 0
+        inter = float(np.count_nonzero(d & t))
+        union = float(np.count_nonzero(d | t))
+        if union < 1.0:
+            return 0.0
+        iou = inter / union
+        if inter < 50.0:
+            return iou * 0.55
+
+        lab_d = cv2.cvtColor(donor_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab_t = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        delta = np.linalg.norm(lab_d[d].mean(axis=0) - lab_t[t].mean(axis=0))
+        color_sim = float(math.exp(-delta / 20.0))
+        return 0.55 * iou + 0.45 * color_sim
+
+    @classmethod
+    def _shift_color(cls, donor_bgr, donor_mask, target_bgr, target_mask, amount):
+        """Pull donor hair toward the lighting/colour of the hair already there."""
+        if amount <= 0.0:
+            return donor_bgr
+        d = donor_mask > 0
+        t = target_mask > 0
+        if np.count_nonzero(d) < 200 or np.count_nonzero(t) < 200:
+            return donor_bgr
+        lab_d = cv2.cvtColor(donor_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab_t = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        shift = (lab_t[t].mean(axis=0) - lab_d[d].mean(axis=0)) * amount
+        shift *= np.array([1.0, 0.5, 0.5], dtype=np.float32)  # keep chroma restrained
+        lab_d += shift
+        return cv2.cvtColor(np.clip(lab_d, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+    # ------------------------------------------------------------------ execute
+
+    def execute(
+        self,
+        input_image,
+        source_image,
+        hair_strength,
+        hair_expand,
+        color_match,
+        auto_skip,
+        skip_threshold,
+        max_fit_error,
+        input_faces_order,
+        input_faces_index,
+        console_log_level,
+    ):
+        frames = batch_tensor_to_pil(input_image)
+        if not frames:
+            return (input_image, "hair: no frames")
+
+        face_index = self._first_index(input_faces_index)
+        max_fit_error = float(max_fit_error)
+
+        # --- donor, processed once per run
+        donor_pil = batch_tensor_to_pil(source_image)[0]
+        donor_cv = cv2.cvtColor(np.array(donor_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
+        donor_faces = analyze_faces(donor_cv, det_size=(1280, 1280)) or []
+        if not donor_faces:
+            logger.warning("[HairTransfer] no face in the donor image, nothing to transfer")
+            return (input_image, "hair: no donor face")
+
+        donor_face = sort_by_order(donor_faces, input_faces_order)[0]
+        m_donor, resid_donor = self._sim_matrix(donor_face.kps)
+        if m_donor is None:
+            return (input_image, "hair: donor keypoints unusable")
+        if resid_donor > max_fit_error * 2.0:
+            logger.warning(
+                f"[HairTransfer] donor is too far from frontal (fit error {resid_donor:.0f}px) - "
+                "use a straight-on portrait for the donor"
+            )
+            return (input_image, f"hair: donor too far from frontal ({resid_donor:.0f}px)")
+
+        donor_aligned = cv2.warpAffine(
+            donor_cv, m_donor, (self.CANVAS, self.CANVAS), flags=cv2.INTER_LINEAR
+        )
+        donor_hair = self._hair_mask(donor_aligned)
+        donor_hair_px = int(np.count_nonzero(donor_hair))
+        if donor_hair_px < 2000:
+            logger.warning(
+                f"[HairTransfer] donor hair mask too small ({donor_hair_px} px) - "
+                "use a portrait where the whole hairstyle is visible"
+            )
+            return (input_image, "hair: donor hair mask too small")
+
+        kernel = np.ones((max(1, int(hair_expand)) * 2 + 1, max(1, int(hair_expand)) * 2 + 1), np.uint8)
+        donor_hair_d = cv2.dilate(donor_hair, kernel) if hair_expand > 0 else donor_hair
+        alpha_canvas = cv2.GaussianBlur(donor_hair_d.astype(np.float32) / 255.0, (0, 0), 3.0)
+        # Clip to the head volume. Without this the donor silhouette keeps its own
+        # volume and sticks out past the skull of the target, which is what makes
+        # the result read as a floating wig instead of hair.
+        head = np.zeros((self.CANVAS, self.CANVAS), np.uint8)
+        cv2.ellipse(
+            head,
+            (int(self.CANVAS * 0.5), int(self.CANVAS * 0.40)),
+            (int(self.CANVAS * 0.27), int(self.CANVAS * 0.30)),
+            0,
+            0,
+            360,
+            255,
+            -1,
+        )
+        head = cv2.GaussianBlur(head.astype(np.float32) / 255.0, (0, 0), 9.0)
+        alpha_canvas = np.clip(alpha_canvas * head * float(hair_strength), 0.0, 1.0)
+
+        def _pick(img_cv, det=640):
+            """-> (matrix, fit_error) for the configured face, or (None, None)."""
+            found = analyze_faces(img_cv, det_size=(det, det)) or []
+            if not found:
+                return None, None
+            ordered = sort_by_order(found, input_faces_order)
+            if face_index >= len(ordered):
+                return None, None
+            return self._sim_matrix(ordered[face_index].kps)
+
+        # --- decide once for the whole clip so the look does not flicker.
+        # Probe the first few frames: frame 0 is often mid-blink or already turned.
+        skip_clip = False
+        if auto_skip:
+            for probe in range(min(6, len(frames))):
+                first = cv2.cvtColor(np.array(frames[probe].convert("RGB")), cv2.COLOR_RGB2BGR)
+                m_first, err_first = _pick(first)
+                if m_first is None or err_first is None or err_first > max_fit_error:
+                    continue
+                first_aligned = cv2.warpAffine(
+                    first, m_first, (self.CANVAS, self.CANVAS), flags=cv2.INTER_LINEAR
+                )
+                target_hair = self._hair_mask(first_aligned)
+                score = self._similarity_score(donor_hair, target_hair, donor_aligned, first_aligned)
+                if score >= float(skip_threshold):
+                    skip_clip = True
+                    logger.info(
+                        f"[HairTransfer] hairstyle already matches the donor "
+                        f"(score {score:.2f} >= {skip_threshold:.2f}), clip left untouched"
+                    )
+                else:
+                    logger.info(
+                        f"[HairTransfer] transferring donor hairstyle "
+                        f"(score {score:.2f} < {skip_threshold:.2f})"
+                    )
+                break
+
+        if skip_clip:
+            return (input_image, f"hair: skipped, too similar (>= {skip_threshold:.2f})")
+
+        out_pils = []
+        applied = 0
+        skipped = 0
+        for idx, pil in enumerate(frames):
+            cv_frame = cv2.cvtColor(np.array(pil.convert("RGB")), cv2.COLOR_RGB2BGR)
+            m, fit_err = _pick(cv_frame)
+            if m is None or fit_err is None:
+                out_pils.append(pil)
+                skipped += 1
+                continue
+            # Once the head turns, the 5 keypoints stop fitting a similarity and the
+            # hair lands off the skull. Leave those frames untouched instead of
+            # pasting a floating wig.
+            if fit_err > max_fit_error:
+                out_pils.append(pil)
+                skipped += 1
+                continue
+
+            aligned = cv2.warpAffine(cv_frame, m, (self.CANVAS, self.CANVAS), flags=cv2.INTER_LINEAR)
+            target_hair = self._hair_mask(aligned)
+            donor_adj = self._shift_color(
+                donor_aligned, donor_hair, aligned, target_hair, float(color_match)
+            )
+            a = alpha_canvas[:, :, None]
+            merged = aligned.astype(np.float32) * (1.0 - a) + donor_adj.astype(np.float32) * a
+            merged = merged.round().astype(np.uint8)
+
+            inv = cv2.invertAffineTransform(m)
+            h, w = cv_frame.shape[:2]
+            back = cv2.warpAffine(merged, inv, (w, h), flags=cv2.INTER_LINEAR)
+            back_a = cv2.warpAffine(alpha_canvas, inv, (w, h), flags=cv2.INTER_LINEAR)[:, :, None]
+            # Only resample where hair was written, everything else stays bit exact.
+            final = cv_frame.astype(np.float32) * (1.0 - back_a) + back.astype(np.float32) * back_a
+            out_pils.append(Image.fromarray(cv2.cvtColor(final.round().astype(np.uint8), cv2.COLOR_BGR2RGB)))
+            applied += 1
+
+            if console_log_level >= 2 and idx % 25 == 0:
+                logger.info(f"[HairTransfer] frame {idx}/{len(frames)}")
+
+        logger.info(
+            f"[HairTransfer] done: {applied}/{len(frames)} frames received donor hair"
+            + (f", {skipped} skipped (no face or fit error > {max_fit_error:.0f}px)" if skipped else "")
+        )
+        return (
+            batched_pil_to_tensor(out_pils),
+            f"hair: applied to {applied}/{len(frames)} frames, {skipped} skipped",
+        )
+
+
 NODE_CLASS_MAPPINGS = {
     # --- MAIN NODES ---
     "ReActorFaceSwap": reactor,
     "ReActorFaceSwapOpt": ReActorPlusOpt,
+    "ReActorSmartVideoSwap": ReActorSmartVideoSwap,
+    "VideoDialogMouthComposite": VideoDialogMouthComposite,
     "ReActorOptions": ReActorOptions,
     "ReActorFaceBoost": ReActorFaceBoost,
     "ReActorMaskHelper": MaskHelper,
     "ReActorSetWeight": ReActorWeight,
+    "ReActorHairTransfer": ReActorHairTransfer,
     # --- Operations with Face Models ---
     "ReActorSaveFaceModel": SaveFaceModel,
     "ReActorLoadFaceModel": LoadFaceModel,
@@ -1756,10 +2583,13 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     # --- MAIN NODES ---
     "ReActorFaceSwap": "ReActor 🌌 Fast Face Swap",
     "ReActorFaceSwapOpt": "ReActor 🌌 Fast Face Swap [OPTIONS]",
+    "ReActorSmartVideoSwap": "ReActor 🌌 Smart Video Face Swap (identity lock)",
+    "VideoDialogMouthComposite": "Video Dialog Fix - Mouth Only Composite",
     "ReActorOptions": "ReActor 🌌 Options",
     "ReActorFaceBoost": "ReActor 🌌 Face Booster",
     "ReActorMaskHelper": "ReActor 🌌 Masking Helper",
     "ReActorSetWeight": "ReActor 🌌 Set Face Swap Weight",
+    "ReActorHairTransfer": "ReActor 🌌 Hair Transfer (donor hairstyle)",
     # --- Operations with Face Models ---
     "ReActorSaveFaceModel": "Save Face Model 🌌 ReActor",
     "ReActorLoadFaceModel": "Load Face Model 🌌 ReActor",

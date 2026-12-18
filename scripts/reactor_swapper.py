@@ -67,6 +67,7 @@ FS_MODEL = None
 CURRENT_FS_MODEL_PATH = None
 
 ANALYSIS_MODELS = {
+    "1280": None,
     "640": None,
     "320": None,
 }
@@ -88,6 +89,7 @@ def unload_all_models():
     FS_MODEL = unload_model(FS_MODEL)
     ANALYSIS_MODELS["320"] = unload_model(ANALYSIS_MODELS["320"])
     ANALYSIS_MODELS["640"] = unload_model(ANALYSIS_MODELS["640"])
+    ANALYSIS_MODELS["1280"] = unload_model(ANALYSIS_MODELS["1280"])
 
 def get_current_faces_model():
     global SOURCE_FACES
